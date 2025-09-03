@@ -1,32 +1,88 @@
 pipeline {
-    agent any
+  agent any
+  options {
+    timestamps()
+    ansiColor('xterm')
+    disableConcurrentBuilds()
+  }
 
-    stages {
-        stage('Clone') {
-            steps {
-                git branch: 'main', url: 'https://github.com/kalyanpd/kalyankk-ecommerce.git'
-            }
-        }
+  parameters {
+    booleanParam(name: 'DEPLOY', defaultValue: false, description: 'Deploy after push')
+    string(name: 'DEPLOY_HOST', defaultValue: '', description: 'SSH host (e.g. ubuntu@1.2.3.4)')
+  }
 
-        stage('Build Docker Image') {
-            steps {
-                sh '''
-                    docker build -t kalyankk-ecommerce:latest ./backend
-                '''
-            }
-        }
+  environment {
+    // change these two to your registry namespace
+    REGISTRY   = 'docker.io'          // or ghcr.io
+    IMAGE_NS   = 'your-docker-username' // e.g. kalyankk
 
-        stage('Run Tests') {
-            steps {
-                sh 'echo "Run your test commands here"'
-            }
-        }
+    BACKEND_IMAGE = "${REGISTRY}/${IMAGE_NS}/kk-api"
+    FRONTEND_IMAGE = "${REGISTRY}/${IMAGE_NS}/kk-web"
+  }
 
-        stage('Deploy') {
-            steps {
-                sh 'echo "Deploy step here"'
-            }
-        }
+  stages {
+    stage('Checkout') {
+      steps { checkout scm }
     }
+
+    stage('Compute Tag') {
+      steps {
+        script {
+          def sha = sh(returnStdout: true, script: 'git rev-parse --short=7 HEAD').trim()
+          env.IMAGE_TAG = "${env.BRANCH_NAME}-${sha}".replaceAll('[^a-zA-Z0-9_.-]','-')
+          echo "Image tag: ${env.IMAGE_TAG}"
+        }
+      }
+    }
+
+    stage('Docker Build') {
+      steps {
+        sh """
+          docker build -t ${BACKEND_IMAGE}:${IMAGE_TAG} backend
+          docker build -f frontend/Dockerfile.prod -t ${FRONTEND_IMAGE}:${IMAGE_TAG} frontend
+        """
+      }
+    }
+
+    stage('Push Images') {
+      steps {
+        withCredentials([usernamePassword(credentialsId: 'dockerhub-creds', usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
+          sh """
+            echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin ${REGISTRY}
+            docker push ${BACKEND_IMAGE}:${IMAGE_TAG}
+            docker push ${FRONTEND_IMAGE}:${IMAGE_TAG}
+            if [ "${BRANCH_NAME}" = "main" ]; then
+              docker tag ${BACKEND_IMAGE}:${IMAGE_TAG} ${BACKEND_IMAGE}:latest
+              docker tag ${FRONTEND_IMAGE}:${IMAGE_TAG} ${FRONTEND_IMAGE}:latest
+              docker push ${BACKEND_IMAGE}:latest
+              docker push ${FRONTEND_IMAGE}:latest
+            fi
+          """
+        }
+      }
+    }
+
+    stage('Deploy (optional)') {
+      when { expression { return params.DEPLOY && params.DEPLOY_HOST?.trim() } }
+      steps {
+        sshagent(credentials: ['prod-ssh']) {
+          sh """
+            scp -o StrictHostKeyChecking=no docker-compose.prod.yml ${DEPLOY_HOST}:~/kalyankk-ecommerce/
+            ssh -o StrictHostKeyChecking=no ${DEPLOY_HOST} \\
+              'cd ~/kalyankk-ecommerce && \\
+               export REGISTRY=${REGISTRY} IMAGE_NS=${IMAGE_NS} TAG=${IMAGE_TAG} && \\
+               docker compose -f docker-compose.prod.yml pull && \\
+               docker compose -f docker-compose.prod.yml up -d && \\
+               docker image prune -f'
+          """
+        }
+      }
+    }
+  }
+
+  post {
+    success { echo "✅ Build complete: ${IMAGE_TAG}" }
+    failure { echo "❌ Build failed." }
+  }
 }
 
